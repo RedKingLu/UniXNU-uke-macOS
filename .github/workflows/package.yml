@@ -124,6 +124,11 @@ jobs:
           done
           [ "$ok" = 1 ]
 
+      - name: Place SM7675 SoC layer in the unixnu feeds cache
+        run: |
+          mkdir -p UniXNU/out/feeds
+          mv UniXNU-sm7675-common UniXNU/out/feeds/UniXNU-sm7675-common-5b154db7
+
       - name: platform seed
         env:
           seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
