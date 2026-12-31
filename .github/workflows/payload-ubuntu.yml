@@ -152,6 +152,22 @@ jobs:
           print('UKE_PANIC_RESET_SECONDS -> 60')
           PY
 
+      - name: Add entry probe reset-before checkpoint
+        working-directory: device
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('board.toml'); s = p.read_text()
+          assert '[payload]\n' in s
+          add = ('[payload]\n'
+                 'entry_probe_reset_delay = 6\n'
+                 'entry_probe_reset_after = "_PE_init_platform"\n'
+                 'entry_probe_reset_before = true\n')
+          s = s.replace('[payload]\n', add, 1)
+          p.write_text(s)
+          print('probe checkpoint added: reset-before _PE_init_platform')
+          PY
+
       - name: Build payload
         working-directory: UniXNU
         env:
