@@ -99,14 +99,17 @@ jobs:
           python3 ../device/scripts/assemble-root-policy-bundle.py --tree "$PWD/$W/tree"
           ls -la "$W/tree/build/sheng-source-storage/" || true
 
-      - name: PRAM progress telemetry + _arm_init gate
+      - name: PRAM progress ladder + trap/vector reset probe
         working-directory: UniXNU
         run: |
           python3 - <<'PY'
           import os, struct
           from pathlib import Path
-          p = Path(os.environ['KERNEL'])
-          d = bytearray(p.read_bytes())
+
+          KERNEL = Path(os.environ['KERNEL'])
+
+          d = bytearray(KERNEL.read_bytes())
+
           ncmds = struct.unpack_from('<I', d, 16)[0]
           off, segs = 32, []
           for _ in range(ncmds):
@@ -115,21 +118,38 @@ jobs:
                   vm, vs, fo, fs = struct.unpack_from('<QQQQ', d, off + 0x18)
                   segs.append((vm, vs, fo, fs))
               off += size
+
+
           def va2off(va):
               for vm, vs, fo, fs in segs:
                   if vm <= va < vm + fs:
                       return fo + (va - vm)
               raise SystemExit('unmapped %x' % va)
+
+
           def movz(rd, imm16, hw=0, sf=1):
               return (0xD2800000 if sf else 0x52800000) | (hw << 21) | ((imm16 & 0xFFFF) << 5) | rd
+
+
           def movk(rd, imm16, hw=0, sf=1):
               return (0xF2800000 if sf else 0x72800000) | (hw << 21) | ((imm16 & 0xFFFF) << 5) | rd
+
+
           def strb_w10_x9(n):
               return 0x39000000 | (n << 10) | 0x120 | 10
+
+
           def b_word(frm, to):
               rel = (to - frm) // 4
               assert -(1 << 25) <= rel < (1 << 25), 'branch out of range'
               return 0x14000000 | (rel & 0x3FFFFFF)
+
+
+          def bcond_word(frm, to, cond):
+              rel = (to - frm) // 4
+              assert -(1 << 18) <= rel < (1 << 18), 'cond branch out of range'
+              return 0x54000000 | ((rel & 0x7FFFF) << 5) | cond
+
 
           MOV_X9_PRAM  = movz(9, 0xFF80, hw=1)      # x9 = 0xFF800000
           MOV_W10_1200 = movz(10, 0x1200, sf=0)
@@ -141,58 +161,136 @@ jobs:
           STRH_W10_4   = 0x7900092A                # strh w10, [x9, #4]
           MOV_W10_ZERO = movz(10, 0x30, sf=0)
           MOV_W10_ONE  = movz(10, 0x31, sf=0)
+          MOV_W10_NUL  = movz(10, 0x00, sf=0)
 
-          # MMU is off from the entry until 0xBB94418, so these are plain physical stores
-          # into PRAM. UkeUsbLogDxe prints pram+0x1200 on the next boot and exports it
-          # through the 1 MiB "UKE-LOG" USB disk.
+          RESET = [movz(0, 9, sf=0), movk(0, 0x8400, hw=1, sf=0),
+                   0xAA1F03E1, 0xAA1F03E2, 0xAA1F03E3,     # mov x1/x2/x3, xzr
+                   0xD4000003,                              # smc #0  (PSCI SYSTEM_RESET)
+                   0xD503205F, 0x14000000]                  # wfe ; b .
+
+          # CNTPCT_EL0 delay, then reset. The kernel itself uses `mrs x1, cntpct_el0`
+          # = 0xD53BE021 at 0xBB9435C, so the encoding is taken from the image.
+          # timebase-hz=24000000 on this device -> 10 s = 240,000,000 ticks = 0x0E4E1C00.
+          # NOTE: the back-edge is patched in emit() because its displacement depends on the
+          # cave address. Encoding a fixed `b.lo` here would branch to itself and turn the
+          # delay into an immediate reset, destroying the host-side timing signal.
+          DELAY_HEAD = [0xD53BE029,                            # mrs x9, cntpct_el0
+                        movz(10, 0x1C00, sf=1),                 # mov x10, #0x1c00
+                        movk(10, 0x0E4E, hw=1, sf=1),           # movk x10, #0xe4e, lsl #16
+                        0x8B0A0129]                             # add x9, x9, x10
+          DELAY_LOOP = 0xD53BE02A                              # mrs x10, cntpct_el0
+          DELAY_CMP  = 0xEB09015F                              # cmp x10, x9
+          DELAY_BODY = [DELAY_LOOP, DELAY_CMP]
+
+          START_FIRST_CPU = 0xfffffff00bb9405c
+          VBAR            = 0xfffffff00bb93000
+
+          # cave pool: 0xBB9248C .. 0xBB93000 is 2932 bytes of zero padding
+          CAVE = 0xfffffff00bb92490
+
           CHECKS = [
-              ('C1 entry',            0xfffffff00bb92488, 0x140006F5, 0xfffffff00bb92490, 'prefix', None),
-              ('C2 _start_first_cpu', 0xfffffff00bb9405c, 0xD510109F, 0xfffffff00bb924d0, 'digit', 6),
-              ('C3 after LC assert',  0xfffffff00bb9410c, 0xF9401C01, 0xfffffff00bb92510, 'digit', 7),
-              ('C4 after pt loops',   0xfffffff00bb94290, 0xD5033B9F, 0xfffffff00bb92550, 'digit', 8),
-              ('C5 before MMU on',    0xfffffff00bb94404, 0xD5033FDF, 0xfffffff00bb92590, 'digit', 9),
+              ('C1 entry',            0xfffffff00bb92488, 0x140006F5, 'prefix', None, 0x50),
+              ('C2 _start_first_cpu', 0xfffffff00bb9405c, 0xD510109F, 'digit', 6, 0x20),
+              ('C3 after LC assert',  0xfffffff00bb9410c, 0xF9401C01, 'digit', 7, 0x20),
+              ('C4 after pt loops',   0xfffffff00bb94290, 0xD5033B9F, 'digit', 8, 0x20),
+              ('C5 before MMU on',    0xfffffff00bb94404, 0xD5033FDF, 'digit', 9, 0x20),
           ]
-          for label, site, orig, cave, kind, arg in CHECKS:
+
+          # (label, site, original word, mark char or None, mark offset, cond or None, size)
+          TRAPS = [
+              ('T1 LC-not-SEGMENT_64', 0xfffffff00bb94108, 0x54000001, 'A', 10, 0x1, 0x40),
+              ('T2 pt-loop-overflow',  0xfffffff00bb9428c, 0x14000000, 'B', 11, None, 0x40),
+              ('T3 sctlr-readback',    0xfffffff00bb94434, 0x54000001, None, None, 0x1, 0x30),
+          ]
+
+          VECTORS = ['sync_el1t', 'irq_el1t', 'fiq_el1t', 'serror_el1t',
+                     'sync_el1h', 'irq_el1h', 'fiq_el1h', 'serror_el1h',
+                     'sync_el0t', 'irq_el0t', 'fiq_el0t', 'serror_el0t',
+                     'sync_el0h', 'irq_el0h', 'fiq_el0h', 'serror_el0h']
+
+          GATE = ('GATE _arm_init', 0xfffffff00c507078, 0xD503237F, 0x40)
+
+
+          # ---- allocate caves ---------------------------------------------------------
+          plan = []          # (label, site, orig, cave, size, kind, payload)
+          cur = CAVE
+          for label, site, orig, kind, arg, size in CHECKS:
+              plan.append((label, site, orig, cur, size, kind, arg))
+              cur += size
+          for label, site, orig, mark, mark_off, cond, size in TRAPS:
+              plan.append((label, site, orig, cur, size, 'trap', (mark, mark_off, cond)))
+              cur += size
+          for i, nm in enumerate(VECTORS):
+              site = VBAR + i * 0x80
+              plan.append(('V%02d %s' % (i, nm), site, 0x14000000, cur, 0x40, 'vector', i))
+              cur += 0x40
+          plan.append((GATE[0], GATE[1], GATE[2], cur, GATE[3], 'gate', None))
+          cur += GATE[3]
+          print('cave pool end %016x (limit %016x)' % (cur, VBAR))
+
+          assert cur <= VBAR, 'cave pool overflow: %016x > %016x' % (cur, VBAR)
+          print('cave pool 0x%016x..0x%016x (%d bytes of %d)' % (CAVE, cur, cur - CAVE, VBAR - CAVE))
+          print()
+
+          # ---- emit -------------------------------------------------------------------
+          for label, site, orig, cave, size, kind, payload in plan:
               so, co = va2off(site), va2off(cave)
               got = struct.unpack_from('<I', d, so)[0]
               assert got == orig, '%s: site word %08x != %08x' % (label, got, orig)
-              assert bytes(d[co:co + 0x40]) == bytes(0x40), '%s: cave not zero' % label
+              assert bytes(d[co:co + size]) == bytes(size), '%s: cave not zero' % label
+
               if kind == 'prefix':
                   body = [MOV_X9_PRAM, MOV_W10_1200, ADD_X9,
                           MOV_W10_UKEP, MOVK_W10_EP, STR_W10_0,
                           MOV_W10_C1, STRH_W10_4,
-                          MOV_W10_ZERO, strb_w10_x9(6), strb_w10_x9(7),
-                          strb_w10_x9(8), strb_w10_x9(9)]
+                          MOV_W10_ZERO,
+                          strb_w10_x9(6), strb_w10_x9(7), strb_w10_x9(8), strb_w10_x9(9),
+                          strb_w10_x9(10), strb_w10_x9(11),
+                          MOV_W10_NUL, strb_w10_x9(12)]
                   # the entry is `b _start_first_cpu` and site+4 is zero padding (udf #0),
                   # so tail-call straight into _start_first_cpu instead of returning.
-                  code = body + [b_word(cave + len(body) * 4, 0xfffffff00bb9405c)]
-              else:
-                  body = [MOV_X9_PRAM, MOV_W10_1200, ADD_X9, MOV_W10_ONE, strb_w10_x9(arg)]
+                  code = body + [b_word(cave + len(body) * 4, START_FIRST_CPU)]
+                  patch = b_word(site, cave)
+              elif kind == 'digit':
+                  body = [MOV_X9_PRAM, MOV_W10_1200, ADD_X9, MOV_W10_ONE, strb_w10_x9(payload)]
                   code = body + [orig]
                   code.append(b_word(cave + len(code) * 4, site + 4))
-              assert len(code) * 4 <= 0x40, '%s: cave too big' % label
+                  patch = b_word(site, cave)
+              elif kind == 'trap':
+                  mark, mark_off, cond = payload
+                  if mark is not None:
+                      body = [MOV_X9_PRAM, MOV_W10_1200, ADD_X9,
+                              movz(10, ord(mark), sf=0), strb_w10_x9(mark_off)]
+                  else:
+                      body = []
+                  code = body + RESET
+                  patch = b_cond = (bcond_word(site, cave, cond) if cond is not None
+                                    else b_word(site, cave))
+              elif kind == 'vector':
+                  body = [MOV_X9_PRAM, MOV_W10_1200, ADD_X9,
+                          movz(10, ord('a') + payload, sf=0), strb_w10_x9(11)]
+                  code = body + RESET
+                  patch = b_word(site, cave)
+              elif kind == 'gate':
+                  # the `mrs` loop head sits right after DELAY_HEAD; the branch is two
+                  # instructions later, so the back-edge displacement is -2.
+                  loop_va = cave + len(DELAY_HEAD) * 4
+                  baddr   = cave + (len(DELAY_HEAD) + 2) * 4
+                  assert (loop_va - baddr) // 4 == -2
+                  back = bcond_word(baddr, loop_va, 0x3)   # b.lo -> loop head (cond LO = 0x3)
+                  code = DELAY_HEAD + DELAY_BODY + [back] + RESET
+                  patch = b_word(site, cave)
+              else:
+                  raise SystemExit('bad kind ' + kind)
+
+              assert len(code) * 4 <= size, '%s: cave too big (%d > %d)' % (label, len(code) * 4, size)
               for i, w in enumerate(code):
                   struct.pack_into('<I', d, co + i * 4, w)
-              struct.pack_into('<I', d, so, b_word(site, cave))
-              print('%-22s site %016x -> cave %016x (%d insns)' % (label, site, cave, len(code)))
+              struct.pack_into('<I', d, so, patch)
+              print('%-24s site %016x -> cave %016x (%2d insns)' % (label, site, cave, len(code)))
 
-          # Gate: reaching _arm_init (tail-called through `ret` from _start_first_cpu)
-          # resets immediately, so the run always self-recovers.
-          GATE_SITE, GATE_CAVE, GATE_ORIG = 0xfffffff00c507078, 0xfffffff00bb925d0, 0xD503237F
-          so, co = va2off(GATE_SITE), va2off(GATE_CAVE)
-          got = struct.unpack_from('<I', d, so)[0]
-          assert got == GATE_ORIG, 'gate site word %08x != %08x' % (got, GATE_ORIG)
-          assert bytes(d[co:co + 0x40]) == bytes(0x40), 'gate cave not zero'
-          gate = [movz(0, 9, sf=0), movk(0, 0x8400, hw=1, sf=0),
-                  0xAA1F03E1, 0xAA1F03E2, 0xAA1F03E3,   # mov x1/x2/x3, xzr
-                  0xD4000003,                            # smc #0  (PSCI SYSTEM_RESET)
-                  0xD503205F, 0x14000000]                 # wfe ; b .
-          for i, w in enumerate(gate):
-              struct.pack_into('<I', d, co + i * 4, w)
-          struct.pack_into('<I', d, so, b_word(GATE_SITE, GATE_CAVE))
-          print('%-22s site %016x -> cave %016x (%d insns)' % ('GATE _arm_init', GATE_SITE, GATE_CAVE, len(gate)))
-          p.write_bytes(bytes(d))
-          print('pram telemetry probe applied to', p)
+          KERNEL.write_bytes(bytes(d))
+          print('probe applied to', KERNEL)
           PY
 
       - name: Allow M (middle) cluster in devicetree generator
