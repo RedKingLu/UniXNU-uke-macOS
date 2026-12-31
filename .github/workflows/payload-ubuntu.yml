@@ -139,7 +139,6 @@ jobs:
             --kernel "$KERNEL" \
             --data-ramdisk "$SEED" \
             --trust-cache /tmp/trust.bundle \
-            --kernel-arg data-reset=1 \
             --kernel-arg=-v \
             --kernel-arg=-uketextconsole \
             --kernel-arg native-ufs-mcq=0 \
