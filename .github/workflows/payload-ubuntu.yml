@@ -103,6 +103,31 @@ jobs:
               print('already patched or pattern absent')
           PY
 
+      - name: Build trust cache bundle from IPSW
+        working-directory: UniXNU
+        run: |
+          ./unixnu ipsw fetch StaticTrustCache Cryptex1,SystemTrustCache Cryptex1,AppTrustCache -D ../device
+          python3 - <<'PY'
+          import struct, os
+          def der(data, at):
+              tag, size = data[at], data[at+1]; at += 2
+              if size & 128:
+                  c = size & 127; size = int.from_bytes(data[at:at+c], "big"); at += c
+              return tag, data[at:at+size], at+size
+          def extract(fn):
+              d = open(fn, "rb").read(); tag, seq, end = der(d, 0); cur = 0; last = None
+              while cur < len(seq):
+                  k, v, cur = der(seq, cur); last = v
+              return last
+          cache = "out/ipsw/26C5035r"
+          st = extract(os.path.join(cache, "141-22233-021.dmg.aea.trustcache"))
+          sy = extract(os.path.join(cache, "141-22145-021.dmg.aea.trustcache"))
+          ap = extract(os.path.join(cache, "141-22106-021.dmg.trustcache"))
+          b = struct.pack("<4I", 3, 16, 16 + len(st), 16 + len(st) + len(sy)) + st + sy + ap
+          open("/tmp/trust.bundle", "wb").write(b)
+          print("trust bundle", len(b))
+          PY
+
       - name: Build payload
         working-directory: UniXNU
         env:
@@ -113,6 +138,8 @@ jobs:
             --uefi ../uefi-uke \
             --kernel "$KERNEL" \
             --data-ramdisk "$SEED" \
+            --trust-cache /tmp/trust.bundle \
+            --kernel-arg data-reset=1 \
             --unique-chip-id "${{ inputs.seed }}"
           ls -la out/uke/macos-27.3-uke/uke-macos/payload/ || true
 
