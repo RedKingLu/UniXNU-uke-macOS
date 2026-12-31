@@ -144,7 +144,6 @@ jobs:
             --kernel-arg=-uketextconsole \
             --kernel-arg native-ufs-mcq=0 \
             --kernel-arg gpu-metal=2 \
-            --kernel-arg data-fua=1 \
             --unique-chip-id "${{ inputs.seed }}"
           ls -la out/uke/macos-27.3-uke/uke-macos/payload/ || true
 
