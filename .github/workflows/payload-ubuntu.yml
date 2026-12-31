@@ -22,7 +22,7 @@ jobs:
         with:
           path: device
 
-      - name: Drop bluetooth=1 from board.toml (doc: hard-freeze; frees 12 cmdline bytes)
+      - name: Drop bluetooth=1 from board.toml (BRINGUP doc says hard-freeze; frees 12 cmdline bytes)
         working-directory: device
         run: |
           python3 - <<'PY'
