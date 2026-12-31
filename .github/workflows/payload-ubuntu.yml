@@ -99,6 +99,52 @@ jobs:
           python3 ../device/scripts/assemble-root-policy-bundle.py --tree "$PWD/$W/tree"
           ls -la "$W/tree/build/sheng-source-storage/" || true
 
+      - name: Custom binary probe at arm_init+0x17c (0xc5071f4)
+        working-directory: UniXNU
+        run: |
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          p = Path('out/uke/macos-27.3-uke/uke-macos/kernel/kernel.macho')
+          data = bytearray(p.read_bytes())
+          ncmds = struct.unpack_from('<I', data, 16)[0]
+          off = 32; segs = []
+          for _ in range(ncmds):
+              cmd, size = struct.unpack_from('<II', data, off)
+              if cmd == 0x19:
+                  vm, vs, fo, fs = struct.unpack_from('<QQQQ', data, off+24)
+                  segs.append((vm, vs, fo, fs))
+              off += size
+          def va2off(va):
+              for vm, vs, fo, fs in segs:
+                  if vm <= va < vm+fs: return fo + (va - vm)
+              raise SystemExit('unmapped %x' % va)
+          SITE = 0xfffffff00c5071f4
+          CAVE = 0xfffffff00bb8b6f8
+          so = va2off(SITE); co = va2off(CAVE)
+          orig = struct.unpack_from('<I', data, so)[0]
+          assert orig == 0xA905FFFF, hex(orig)
+          assert bytes(data[co:co+0x50]) == bytes(0x50), 'cave not zero'
+          code = [orig, 0xD53BE021, 0x529A0002, 0x72A0DBA2, 0x8B020022]
+          loop = len(code)
+          code += [0xD5033FDF, 0xD53BE021, 0xEB02003F]
+          here = len(code); delta = loop - here
+          code.append(0x54000000 | ((delta & 0x7FFFF) << 5) | 0x3)
+          code += [0x52800120, 0x72B08000, 0xAA1F03E1, 0xAA1F03E2, 0xAA1F03E3]
+          code.append(0xD4000003)
+          spin = len(code)
+          code.append(0xD503205F)
+          here = len(code); dd = spin - here
+          code.append(0x14000000 | (dd & 0x3FFFFFF))
+          for i, w in enumerate(code):
+              struct.pack_into('<I', data, co + i*4, w)
+          rel = (CAVE - SITE) // 4
+          bw = 0x14000000 | (rel & 0x3FFFFFF)
+          struct.pack_into('<I', data, so, bw)
+          p.write_bytes(bytes(data))
+          print('custom probe patched: site', hex(SITE), 'to cave', hex(CAVE), 'branch', hex(bw))
+          PY
+
       - name: Allow M (middle) cluster in devicetree generator
         working-directory: UniXNU
         run: |
@@ -152,21 +198,15 @@ jobs:
           print('UKE_PANIC_RESET_SECONDS -> 60')
           PY
 
-      - name: Add entry probe reset-before checkpoint
+      - name: Disable entry-probe injection (custom binary probe used instead)
         working-directory: device
         run: |
           python3 - <<'PY'
           from pathlib import Path
           p = Path('board.toml'); s = p.read_text()
-          assert '[payload]\n' in s
-          add = ('[payload]\n'
-                 'entry_probe_reset_delay = 6\n'
-                 'entry_probe_reset_after = "_PE_set_kc_header"\n'
-                 'entry_probe_reset_before = true\n')
-          s = s.replace('[payload]\n', add, 1)
           s = s.replace('panic_screen = true', 'panic_screen = false', 1)
           p.write_text(s)
-          print('stage-3 reset probe: reset 6s after MMU enable')
+          print('entry-probe injection skipped; panic_screen=false')
           PY
 
       - name: Build payload
