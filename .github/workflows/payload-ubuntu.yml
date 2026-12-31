@@ -164,8 +164,9 @@ jobs:
                  'entry_probe_reset_after = "_PE_init_platform"\n'
                  'entry_probe_reset_before = true\n')
           s = s.replace('[payload]\n', add, 1)
+          s = s.replace('panic_screen = true', 'panic_screen = false', 1)
           p.write_text(s)
-          print('probe checkpoint added: reset-before _PE_init_platform')
+          print('probe checkpoint added; panic_screen disabled to fit stage-4 cave')
           PY
 
       - name: Build payload
