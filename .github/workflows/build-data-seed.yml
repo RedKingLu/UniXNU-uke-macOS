@@ -57,6 +57,8 @@ jobs:
           git -C UniXNU-sm7675-common remote add origin "$url"
           git -C UniXNU-sm7675-common fetch -q --depth 1 origin "$sha" || git -C UniXNU-sm7675-common fetch -q origin
           git -C UniXNU-sm7675-common checkout -q "$sha"
+          mkdir -p UniXNU/out/feeds
+          mv UniXNU-sm7675-common UniXNU/out/feeds/UniXNU-sm7675-common-5b154db7
 
       - name: Host tools
         run: brew install openssl@3 ipsw
