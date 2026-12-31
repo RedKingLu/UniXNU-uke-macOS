@@ -161,7 +161,8 @@ jobs:
           assert '[payload]\n' in s
           add = ('[payload]\n'
                  'entry_probe_reset_delay = 6\n'
-                 'entry_probe_reset_after = "_ml_default_rop_pid"\n')
+                 'entry_probe_reset_after = "_cpu_data_init"\n'
+                 'entry_probe_reset_before = true\n')
           s = s.replace('[payload]\n', add, 1)
           s = s.replace('panic_screen = true', 'panic_screen = false', 1)
           p.write_text(s)
