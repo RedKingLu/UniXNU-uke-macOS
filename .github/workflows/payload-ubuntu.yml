@@ -140,6 +140,18 @@ jobs:
           print("trust bundle", len(b))
           PY
 
+      - name: Extend panic screen hold to 60s
+        working-directory: device
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('scripts/xnu-panic-screen.c'); s = p.read_text()
+          old = '#define UKE_PANIC_RESET_SECONDS 20'
+          assert old in s, 'default define not found'
+          p.write_text(s.replace(old, '#define UKE_PANIC_RESET_SECONDS 60'))
+          print('UKE_PANIC_RESET_SECONDS -> 60')
+          PY
+
       - name: Build payload
         working-directory: UniXNU
         env:
