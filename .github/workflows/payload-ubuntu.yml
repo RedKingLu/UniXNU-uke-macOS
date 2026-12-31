@@ -87,6 +87,22 @@ jobs:
           python3 ../device/scripts/assemble-root-policy-bundle.py --tree "$PWD/$W/tree"
           ls -la "$W/tree/build/sheng-source-storage/" || true
 
+      - name: Allow M (middle) cluster in devicetree generator
+        working-directory: UniXNU
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('scripts/unixnu/devicetree.py')
+          s = p.read_text()
+          old = "if kind not in (['E'], ['P']):"
+          new = "if kind not in (['E'], ['P'], ['M']):"
+          if old in s:
+              p.write_text(s.replace(old, new))
+              print('patched devicetree.py for M cluster')
+          else:
+              print('already patched or pattern absent')
+          PY
+
       - name: Build payload
         working-directory: UniXNU
         env:
