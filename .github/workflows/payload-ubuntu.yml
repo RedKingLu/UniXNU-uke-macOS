@@ -161,8 +161,7 @@ jobs:
           assert '[payload]\n' in s
           add = ('[payload]\n'
                  'entry_probe_reset_delay = 6\n'
-                 'entry_probe_reset_after = "_OSRuntimeSignStructors"\n'
-                 'entry_probe_reset_before = true\n')
+                 'entry_probe_reset_after = "_PE_set_kc_header"\n')
           s = s.replace('[payload]\n', add, 1)
           s = s.replace('panic_screen = true', 'panic_screen = false', 1)
           p.write_text(s)
