@@ -99,15 +99,65 @@ jobs:
           python3 ../device/scripts/assemble-root-policy-bundle.py --tree "$PWD/$W/tree"
           ls -la "$W/tree/build/sheng-source-storage/" || true
 
-      - name: PRAM progress ladder + trap/vector reset probe
+      - name: Graded-reset ladder probe (depth = number of PSCI resets)
         working-directory: UniXNU
         run: |
           python3 - <<'PY'
-          import os, struct
+          """Graded-reset ladder probe for the uke macOS kernel.
+
+          Why this shape
+          --------------
+          The only host-readable channels on this board are `slot-retry-count:a` (from
+          fastboot) and wall-clock time. `UKE_VENDOR_USB = 0` in the flashed DSC means
+          the UEFI log disk is never exposed, so PRAM text cannot be read back. The probe
+          therefore encodes depth as *how many PSCI resets happen before ABL runs out of
+          retries*, and makes every dangerous path reset on its own so no boot ever needs
+          a human to watch the screen.
+
+          PRAM 0xFF800000 + 0x1200 is the kernel's own slot: UEFI only reads it
+          (UkeUsbLogDxe.c:1556), and UEFI's own persistence lives at 0xA7605000, so a
+          counter there survives PSCI SYSTEM_RESET.
+
+          Slot layout
+          -----------
+              +0x00  u32  magic 0x50454B55 ("UKEP")
+              +0x04  u32  boot counter, incremented once per boot at the entry
+
+          Ladder
+          ------
+          The entry increments the counter. A checkpoint at level N resets only when the
+          counter equals N, so each boot advances exactly one rung:
+
+              attempt 1  counter 1  C1 entry              resets immediately
+              attempt 2  counter 2  C2 _start_first_cpu   resets immediately
+              attempt 3  counter 3  C3 after LC assert    resets immediately
+              attempt 4  counter 4  C4 after pt loops     resets immediately
+              attempt 5  counter 5  C5 before MMU on      resets immediately
+              attempt 6  counter 6  GATE _arm_init        resets immediately
+              attempt 7  counter 7  nothing matches       the kernel runs free
+
+          The entry always increments, so no rung can loop forever: a trap or an exception
+          resets without touching the counter, and the next boot is one rung further up.
+
+          Reading the result
+          ------------------
+          `set_active a` restores `slot-retry-count:a` to 7 (measured), so all seven
+          attempts fit. Poll the variable while the device boots; each decrement is one
+          attempt, and the time between decrements says what happened:
+
+              fast reset          a checkpoint was reached
+              ~3 s then reset     a spin-trap or an exception vector fired
+              one long hang       PSCI reset does not work this early, or the kernel
+                                  never executed at all
+
+          retry-count 6 at the end means no reset ever happened, i.e. the kernel's first
+          instruction never ran.
+          """
+          import os
+          import struct
           from pathlib import Path
 
           KERNEL = Path(os.environ['KERNEL'])
-
           d = bytearray(KERNEL.read_bytes())
 
           ncmds = struct.unpack_from('<I', d, 16)[0]
@@ -127,6 +177,7 @@ jobs:
               raise SystemExit('unmapped %x' % va)
 
 
+          # ---- encodings -------------------------------------------------------------
           def movz(rd, imm16, hw=0, sf=1):
               return (0xD2800000 if sf else 0x52800000) | (hw << 21) | ((imm16 & 0xFFFF) << 5) | rd
 
@@ -135,8 +186,26 @@ jobs:
               return (0xF2800000 if sf else 0x72800000) | (hw << 21) | ((imm16 & 0xFFFF) << 5) | rd
 
 
-          def strb_w10_x9(n):
-              return 0x39000000 | (n << 10) | 0x120 | 10
+          def ldr_w(rt, rn, byte_off):
+              assert byte_off % 4 == 0 and 0 <= byte_off // 4 < 4096
+              return 0xB9400000 | ((byte_off // 4) << 10) | (rn << 5) | rt
+
+
+          def str_w(rt, rn, byte_off):
+              assert byte_off % 4 == 0 and 0 <= byte_off // 4 < 4096
+              return 0xB9000000 | ((byte_off // 4) << 10) | (rn << 5) | rt
+
+
+          def add_w(rd, rn, imm12):
+              return 0x11000000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd
+
+
+          def cmp_w(rn, imm12):
+              return 0x71000000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | 31
+
+
+          def cmp_w_reg(rn, rm):
+              return 0x6B000000 | (rm << 16) | (rn << 5) | 31
 
 
           def b_word(frm, to):
@@ -151,56 +220,48 @@ jobs:
               return 0x54000000 | ((rel & 0x7FFFF) << 5) | cond
 
 
-          MOV_X9_PRAM  = movz(9, 0xFF80, hw=1)      # x9 = 0xFF800000
-          MOV_W10_1200 = movz(10, 0x1200, sf=0)
-          ADD_X9       = 0x8B0A0129                # add x9, x9, x10
-          MOV_W10_UKEP = movz(10, 0x4B55, sf=0)
-          MOVK_W10_EP  = movk(10, 0x5045, hw=1, sf=0)
-          STR_W10_0    = 0xB900012A                # str  w10, [x9]
-          MOV_W10_C1   = movz(10, 0x313A, sf=0)
-          STRH_W10_4   = 0x7900092A                # strh w10, [x9, #4]
-          MOV_W10_ZERO = movz(10, 0x30, sf=0)
-          MOV_W10_ONE  = movz(10, 0x31, sf=0)
-          MOV_W10_NUL  = movz(10, 0x00, sf=0)
-
+          # PSCI SYSTEM_RESET. The kernel itself issues `movz w0,#9; movk w0,#0x8400,lsl#16;
+          # smc #0` in 26 places, so both the conduit and the function id come from the image.
           RESET = [movz(0, 9, sf=0), movk(0, 0x8400, hw=1, sf=0),
-                   0xAA1F03E1, 0xAA1F03E2, 0xAA1F03E3,     # mov x1/x2/x3, xzr
-                   0xD4000003,                              # smc #0  (PSCI SYSTEM_RESET)
-                   0xD503205F, 0x14000000]                  # wfe ; b .
+                   0xAA1F03E1, 0xAA1F03E2, 0xAA1F03E3,
+                   0xD4000003,
+                   0xD503205F, 0x14000000]
 
-          # CNTPCT_EL0 delay, then reset. The kernel itself uses `mrs x1, cntpct_el0`
-          # = 0xD53BE021 at 0xBB9435C, so the encoding is taken from the image.
-          # timebase-hz=24000000 on this device -> 10 s = 240,000,000 ticks = 0x0E4E1C00.
-          # NOTE: the back-edge is patched in emit() because its displacement depends on the
-          # cave address. Encoding a fixed `b.lo` here would branch to itself and turn the
-          # delay into an immediate reset, destroying the host-side timing signal.
-          DELAY_HEAD = [0xD53BE029,                            # mrs x9, cntpct_el0
-                        movz(10, 0x1C00, sf=1),                 # mov x10, #0x1c00
-                        movk(10, 0x0E4E, hw=1, sf=1),           # movk x10, #0xe4e, lsl #16
-                        0x8B0A0129]                             # add x9, x9, x10
-          DELAY_LOOP = 0xD53BE02A                              # mrs x10, cntpct_el0
-          DELAY_CMP  = 0xEB09015F                              # cmp x10, x9
-          DELAY_BODY = [DELAY_LOOP, DELAY_CMP]
+          # x9 = 0xFF800000 + 0x1200
+          PRAM_HEAD = [movz(9, 0xFF80, hw=1), movz(10, 0x1200, sf=0), 0x8B0A0129]
+
+          MAGIC = 0x50454B55            # "UKEP"
+
+          # ~3 s at timebase-hz=24000000 -> 72,000,000 ticks = 0x044AA200.
+          # `mrs xN, cntpct_el0` is 0xD53BE000 | N, taken from the kernel's own
+          # `mrs x1, cntpct_el0` = 0xD53BE021 at 0xBB9435C.
+          DELAY_TICKS = 0x044AA200
+          DELAY_HEAD = [0xD53BE029,                                   # mrs x9, cntpct_el0
+                        movz(10, DELAY_TICKS & 0xFFFF),               # mov x10, #0xa200
+                        movk(10, DELAY_TICKS >> 16, hw=1),            # movk x10, #0x44a, lsl #16
+                        0x8B0A0129]                                   # add x9, x9, x10
+          DELAY_BODY = [0xD53BE02A,                                   # mrs x10, cntpct_el0
+                        0xEB09015F]                                   # cmp x10, x9
 
           START_FIRST_CPU = 0xfffffff00bb9405c
-          VBAR            = 0xfffffff00bb93000
-
-          # cave pool: 0xBB9248C .. 0xBB93000 is 2932 bytes of zero padding
+          VBAR = 0xfffffff00bb93000
           CAVE = 0xfffffff00bb92490
 
+          # (label, site, original word, level, cave size)
           CHECKS = [
-              ('C1 entry',            0xfffffff00bb92488, 0x140006F5, 'prefix', None, 0x50),
-              ('C2 _start_first_cpu', 0xfffffff00bb9405c, 0xD510109F, 'digit', 6, 0x20),
-              ('C3 after LC assert',  0xfffffff00bb9410c, 0xF9401C01, 'digit', 7, 0x20),
-              ('C4 after pt loops',   0xfffffff00bb94290, 0xD5033B9F, 'digit', 8, 0x20),
-              ('C5 before MMU on',    0xfffffff00bb94404, 0xD5033FDF, 'digit', 9, 0x20),
+              ('C1 entry',            0xfffffff00bb92488, 0x140006F5, 1, 0xA0),
+              ('C2 _start_first_cpu', 0xfffffff00bb9405c, 0xD510109F, 2, 0x50),
+              ('C3 after LC assert',  0xfffffff00bb9410c, 0xF9401C01, 3, 0x50),
+              ('C4 after pt loops',   0xfffffff00bb94290, 0xD5033B9F, 4, 0x50),
+              ('C5 before MMU on',    0xfffffff00bb94404, 0xD5033FDF, 5, 0x50),
+              ('GATE _arm_init',      0xfffffff00c507078, 0xD503237F, 6, 0x50),
           ]
 
-          # (label, site, original word, mark char or None, mark offset, cond or None, size)
+          # (label, site, original word, cond or None, cave size)
           TRAPS = [
-              ('T1 LC-not-SEGMENT_64', 0xfffffff00bb94108, 0x54000001, 'A', 10, 0x1, 0x40),
-              ('T2 pt-loop-overflow',  0xfffffff00bb9428c, 0x14000000, 'B', 11, None, 0x40),
-              ('T3 sctlr-readback',    0xfffffff00bb94434, 0x54000001, None, None, 0x1, 0x30),
+              ('T1 LC-not-SEGMENT_64', 0xfffffff00bb94108, 0x54000001, 0x1, 0x50),
+              ('T2 pt-loop-overflow',  0xfffffff00bb9428c, 0x14000000, None, 0x50),
+              ('T3 sctlr-readback',    0xfffffff00bb94434, 0x54000001, 0x1, 0x50),
           ]
 
           VECTORS = ['sync_el1t', 'irq_el1t', 'fiq_el1t', 'serror_el1t',
@@ -208,89 +269,100 @@ jobs:
                      'sync_el0t', 'irq_el0t', 'fiq_el0t', 'serror_el0t',
                      'sync_el0h', 'irq_el0h', 'fiq_el0h', 'serror_el0h']
 
-          GATE = ('GATE _arm_init', 0xfffffff00c507078, 0xD503237F, 0x40)
-
-
-          # ---- allocate caves ---------------------------------------------------------
-          plan = []          # (label, site, orig, cave, size, kind, payload)
+          # ---- allocate --------------------------------------------------------------
+          plan = []
           cur = CAVE
-          for label, site, orig, kind, arg, size in CHECKS:
-              plan.append((label, site, orig, cur, size, kind, arg))
+          for label, site, orig, level, size in CHECKS:
+              plan.append((label, site, orig, cur, size, 'check', level))
               cur += size
-          for label, site, orig, mark, mark_off, cond, size in TRAPS:
-              plan.append((label, site, orig, cur, size, 'trap', (mark, mark_off, cond)))
+          for label, site, orig, cond, size in TRAPS:
+              plan.append((label, site, orig, cur, size, 'trap', cond))
               cur += size
           for i, nm in enumerate(VECTORS):
-              site = VBAR + i * 0x80
-              plan.append(('V%02d %s' % (i, nm), site, 0x14000000, cur, 0x40, 'vector', i))
-              cur += 0x40
-          plan.append((GATE[0], GATE[1], GATE[2], cur, GATE[3], 'gate', None))
-          cur += GATE[3]
-          print('cave pool end %016x (limit %016x)' % (cur, VBAR))
+              plan.append(('V%02d %s' % (i, nm), VBAR + i * 0x80, 0x14000000, cur, 0x50, 'vector', None))
+              cur += 0x50
 
           assert cur <= VBAR, 'cave pool overflow: %016x > %016x' % (cur, VBAR)
-          print('cave pool 0x%016x..0x%016x (%d bytes of %d)' % (CAVE, cur, cur - CAVE, VBAR - CAVE))
-          print()
+          print('cave pool 0x%016x..0x%016x (%d of %d bytes)'
+                % (CAVE, cur, cur - CAVE, VBAR - CAVE))
 
-          # ---- emit -------------------------------------------------------------------
-          for label, site, orig, cave, size, kind, payload in plan:
+
+          def delay_then_reset(cave):
+              """DELAY_HEAD, a two-instruction loop, the back-edge, then RESET."""
+              loop_va = cave + len(DELAY_HEAD) * 4
+              baddr = cave + (len(DELAY_HEAD) + 2) * 4
+              assert (loop_va - baddr) // 4 == -2, 'back-edge displacement must be -2'
+              back = bcond_word(baddr, loop_va, 0x3)      # b.lo -> loop head
+              return DELAY_HEAD + DELAY_BODY + [back] + RESET
+
+
+          def emit(label, site, cave, size, code, patch):
               so, co = va2off(site), va2off(cave)
               got = struct.unpack_from('<I', d, so)[0]
-              assert got == orig, '%s: site word %08x != %08x' % (label, got, orig)
+              assert got == orig_word[label], '%s: site word %08x != %08x' % (label, got, orig_word[label])
               assert bytes(d[co:co + size]) == bytes(size), '%s: cave not zero' % label
-
-              if kind == 'prefix':
-                  body = [MOV_X9_PRAM, MOV_W10_1200, ADD_X9,
-                          MOV_W10_UKEP, MOVK_W10_EP, STR_W10_0,
-                          MOV_W10_C1, STRH_W10_4,
-                          MOV_W10_ZERO,
-                          strb_w10_x9(6), strb_w10_x9(7), strb_w10_x9(8), strb_w10_x9(9),
-                          strb_w10_x9(10), strb_w10_x9(11),
-                          MOV_W10_NUL, strb_w10_x9(12)]
-                  # the entry is `b _start_first_cpu` and site+4 is zero padding (udf #0),
-                  # so tail-call straight into _start_first_cpu instead of returning.
-                  code = body + [b_word(cave + len(body) * 4, START_FIRST_CPU)]
-                  patch = b_word(site, cave)
-              elif kind == 'digit':
-                  body = [MOV_X9_PRAM, MOV_W10_1200, ADD_X9, MOV_W10_ONE, strb_w10_x9(payload)]
-                  code = body + [orig]
-                  code.append(b_word(cave + len(code) * 4, site + 4))
-                  patch = b_word(site, cave)
-              elif kind == 'trap':
-                  mark, mark_off, cond = payload
-                  if mark is not None:
-                      body = [MOV_X9_PRAM, MOV_W10_1200, ADD_X9,
-                              movz(10, ord(mark), sf=0), strb_w10_x9(mark_off)]
-                  else:
-                      body = []
-                  code = body + RESET
-                  patch = b_cond = (bcond_word(site, cave, cond) if cond is not None
-                                    else b_word(site, cave))
-              elif kind == 'vector':
-                  body = [MOV_X9_PRAM, MOV_W10_1200, ADD_X9,
-                          movz(10, ord('a') + payload, sf=0), strb_w10_x9(11)]
-                  code = body + RESET
-                  patch = b_word(site, cave)
-              elif kind == 'gate':
-                  # the `mrs` loop head sits right after DELAY_HEAD; the branch is two
-                  # instructions later, so the back-edge displacement is -2.
-                  loop_va = cave + len(DELAY_HEAD) * 4
-                  baddr   = cave + (len(DELAY_HEAD) + 2) * 4
-                  assert (loop_va - baddr) // 4 == -2
-                  back = bcond_word(baddr, loop_va, 0x3)   # b.lo -> loop head (cond LO = 0x3)
-                  code = DELAY_HEAD + DELAY_BODY + [back] + RESET
-                  patch = b_word(site, cave)
-              else:
-                  raise SystemExit('bad kind ' + kind)
-
-              assert len(code) * 4 <= size, '%s: cave too big (%d > %d)' % (label, len(code) * 4, size)
+              assert len(code) * 4 <= size, '%s: cave too small (%d > %d)' % (label, len(code) * 4, size)
               for i, w in enumerate(code):
                   struct.pack_into('<I', d, co + i * 4, w)
               struct.pack_into('<I', d, so, patch)
               print('%-24s site %016x -> cave %016x (%2d insns)' % (label, site, cave, len(code)))
 
+
+          orig_word = {label: orig for label, _, orig, _, _ in CHECKS}
+          orig_word.update({label: orig for label, _, orig, _, _ in TRAPS})
+          for i, nm in enumerate(VECTORS):
+              orig_word['V%02d %s' % (i, nm)] = 0x14000000
+
+          # ---- emit ------------------------------------------------------------------
+          for label, site, orig, cave, size, kind, arg in plan:
+              if kind == 'check':
+                  level = arg
+                  if level == 1:
+                      # The entry has to install the magic and clear a stale counter before
+                      # anything else reads it, otherwise a wiped PRAM makes every attempt
+                      # look like rung 1 and the ladder never climbs.
+                      head = PRAM_HEAD + [
+                          ldr_w(11, 9, 0),                          # w11 = magic
+                          movz(12, MAGIC & 0xFFFF, sf=0),
+                          movk(12, MAGIC >> 16, hw=1, sf=0),
+                          cmp_w_reg(11, 12),
+                      ]
+                      b1 = cave + len(head) * 4
+                      ok1 = b1 + 4 + 3 * 4
+                      init = [movz(13, 0, sf=0), str_w(13, 9, 4), str_w(12, 9, 0)]
+                      code = head + [bcond_word(b1, ok1, 0x0)] + init
+                  else:
+                      code = PRAM_HEAD
+
+                  code = code + [ldr_w(11, 9, 4)]
+                  if level == 1:
+                      code = code + [add_w(11, 11, 1), str_w(11, 9, 4)]
+                  code = code + [cmp_w(11, level)]
+                  b2 = cave + len(code) * 4
+                  skip = b2 + 4 + len(RESET) * 4
+                  code = code + [bcond_word(b2, skip, 0x1)] + RESET
+                  if level == 1:
+                      # site+4 is zero padding (udf #0), so tail-call _start_first_cpu.
+                      code.append(b_word(cave + len(code) * 4, START_FIRST_CPU))
+                  else:
+                      code.append(orig)
+                      code.append(b_word(cave + len(code) * 4, site + 4))
+                  emit(label, site, cave, size, code, b_word(site, cave))
+              else:
+                  # Traps and vectors never touch the counter: the entry already advanced it,
+                  # so the next boot climbs one rung instead of looping on the same one.
+                  #
+                  # A vector entry must be an UNCONDITIONAL branch. `arg` is the condition
+                  # for a conditional trap site and None for everything else; encoding a
+                  # vector as `b.cond` would leave the jump to chance, because NZCV is
+                  # whatever the exception left behind, and a fall-through lands on the
+                  # `b <self>` that used to sit there.
+                  code = delay_then_reset(cave)
+                  patch = (bcond_word(site, cave, arg) if arg is not None else b_word(site, cave))
+                  emit(label, site, cave, size, code, patch)
+
           KERNEL.write_bytes(bytes(d))
-          print('probe applied to', KERNEL)
+          print('ladder probe applied to', KERNEL)
           PY
 
       - name: Allow M (middle) cluster in devicetree generator
