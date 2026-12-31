@@ -160,13 +160,11 @@ jobs:
           p = Path('board.toml'); s = p.read_text()
           assert '[payload]\n' in s
           add = ('[payload]\n'
-                 'entry_probe_reset_delay = 6\n'
-                 'entry_probe_reset_after = "_PE_init_platform"\n'
-                 'entry_probe_reset_before = true\n')
+                 'entry_probe_reset_delay = 6\n')
           s = s.replace('[payload]\n', add, 1)
           s = s.replace('panic_screen = true', 'panic_screen = false', 1)
           p.write_text(s)
-          print('probe checkpoint added; panic_screen disabled to fit stage-4 cave')
+          print('stage-3 reset probe: reset 6s after MMU enable')
           PY
 
       - name: Build payload
