@@ -99,7 +99,7 @@ jobs:
           python3 ../device/scripts/assemble-root-policy-bundle.py --tree "$PWD/$W/tree"
           ls -la "$W/tree/build/sheng-source-storage/" || true
 
-      - name: Custom binary probe at arm_init+0x17c (0xc5071f4)
+      - name: Slide spin detector (0xc5071f4 counter init + 0xc507500 counter)
         working-directory: UniXNU
         run: |
           python3 - <<'PY'
@@ -119,30 +119,55 @@ jobs:
               for vm, vs, fo, fs in segs:
                   if vm <= va < vm+fs: return fo + (va - vm)
               raise SystemExit('unmapped %x' % va)
-          SITE = 0xfffffff00c5071f4
-          CAVE = 0xfffffff00bb8b6f8
-          so = va2off(SITE); co = va2off(CAVE)
-          orig = struct.unpack_from('<I', data, so)[0]
-          assert orig == 0xA905FFFF, hex(orig)
-          assert bytes(data[co:co+0x50]) == bytes(0x50), 'cave not zero'
-          code = [orig, 0xD53BE021, 0x529A0002, 0x72A0DBA2, 0x8B020022]
-          loop = len(code)
-          code += [0xD5033FDF, 0xD53BE021, 0xEB02003F]
-          here = len(code); delta = loop - here
-          code.append(0x54000000 | ((delta & 0x7FFFF) << 5) | 0x3)
-          code += [0x52800120, 0x72B08000, 0xAA1F03E1, 0xAA1F03E2, 0xAA1F03E3]
-          code.append(0xD4000003)
-          spin = len(code)
-          code.append(0xD503205F)
-          here = len(code); dd = spin - here
-          code.append(0x14000000 | (dd & 0x3FFFFFF))
-          for i, w in enumerate(code):
+
+          # patch A: zero the spin counter at the slide entry (kernel_collection_slide, 0xc5071f4)
+          SITE_A = 0xfffffff00c5071f4
+          CAVE_A = 0xfffffff00bb8b740
+          so = va2off(SITE_A); co = va2off(CAVE_A)
+          orig_a = struct.unpack_from('<I', data, so)[0]
+          assert orig_a == 0xA905FFFF, hex(orig_a)
+          assert bytes(data[co:co+0x10]) == bytes(0x10), 'cave A not zero'
+          code_a = [orig_a, 0xF9000FFF]          # stp xzr,xzr,[sp,#0x58] ; str xzr,[sp,#0x18]
+          back_a = len(code_a); code_a.append(0)
+          rel_a = (SITE_A + 4 - (CAVE_A + back_a*4)) // 4
+          code_a[back_a] = 0x14000000 | (rel_a & 0x3FFFFFF)
+          for i, w in enumerate(code_a):
               struct.pack_into('<I', data, co + i*4, w)
-          rel = (CAVE - SITE) // 4
-          bw = 0x14000000 | (rel & 0x3FFFFFF)
-          struct.pack_into('<I', data, so, bw)
+          bw_a = 0x14000000 | (((CAVE_A - SITE_A)//4) & 0x3FFFFFF)
+          struct.pack_into('<I', data, so, bw_a)
+
+          # patch B: spin detector at the slide inner loop head (0xc507500); continues normally,
+          # resets only after 0xFFF000 inner iterations (a real walk needs a few hundred)
+          SITE_B = 0xfffffff00c507500
+          CAVE_B = 0xfffffff00bb8b6f8
+          so = va2off(SITE_B); co = va2off(CAVE_B)
+          orig_b = struct.unpack_from('<I', data, so)[0]
+          assert orig_b == 0xB869794D, hex(orig_b)
+          assert bytes(data[co:co+0x50]) == bytes(0x50), 'cave B not zero'
+          code_b = [orig_b,
+                    0xA900ABE9,      # stp x9, x10, [sp, #0x08]
+                    0xF9400FE9,      # ldr x9, [sp, #0x18]
+                    0x91000529,      # add x9, x9, #1
+                    0xF9000FE9,      # str x9, [sp, #0x18]
+                    0xF17FFD3F]      # cmp x9, #0xFFF, lsl #12
+          hs_at = len(code_b); code_b.append(0)
+          code_b.append(0xA940ABE9)  # ldp x9, x10, [sp, #0x08]
+          back_b = len(code_b); code_b.append(0)
+          reset_at = len(code_b)
+          code_b += [0x52800120, 0x72B08000, 0xAA1F03E1, 0xAA1F03E2, 0xAA1F03E3, 0xD4000003]
+          spin_at = len(code_b); code_b.append(0xD503205F)
+          code_b.append(0x14000000 | ((-1) & 0x3FFFFFF))
+          code_b[hs_at] = 0x54000000 | (((reset_at - hs_at) & 0x7FFFF) << 5) | 0x2
+          rel_b = (SITE_B + 4 - (CAVE_B + back_b*4)) // 4
+          code_b[back_b] = 0x14000000 | (rel_b & 0x3FFFFFF)
+          assert len(code_b)*4 <= 0x50, len(code_b)*4
+          for i, w in enumerate(code_b):
+              struct.pack_into('<I', data, co + i*4, w)
+          bw_b = 0x14000000 | (((CAVE_B - SITE_B)//4) & 0x3FFFFFF)
+          struct.pack_into('<I', data, so, bw_b)
           p.write_bytes(bytes(data))
-          print('custom probe patched: site', hex(SITE), 'to cave', hex(CAVE), 'branch', hex(bw))
+          print('patch A', hex(SITE_A), '->', hex(CAVE_A), hex(bw_a))
+          print('patch B', hex(SITE_B), '->', hex(CAVE_B), hex(bw_b))
           PY
 
       - name: Allow M (middle) cluster in devicetree generator
@@ -210,9 +235,24 @@ jobs:
                  'entry_probe_reset_after = "_PE_set_kc_header"\n'
                  'entry_probe_reset_before = true\n')
           s = s.replace('[payload]\n', add, 1)
-          s = s.replace('panic_screen = true', 'panic_screen = false', 1)
+          # panic_screen stays true: an early panic must draw, flush to pram and reset after 60 s
           p.write_text(s)
           print('entry-probe injection restored')
+          PY
+
+      - name: Enable pram panic region (panic text -> firmware log)
+        working-directory: device
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path('board.toml'); s = p.read_text()
+          assert '[payload.adt]\n' in s
+          s = re.sub(r'(?m)^panic_region = .*$', '', s)
+          s = s.replace('[payload.adt]\n',
+                        '[payload.adt]\npanic_region = "0xFF800000:0x380000"\n', 1)
+          p.write_text(s)
+          print('panic_region enabled')
           PY
 
       - name: Build payload
