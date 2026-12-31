@@ -103,9 +103,9 @@ jobs:
         working-directory: UniXNU
         run: |
           python3 - <<'PY'
-          import struct
+          import os, struct
           from pathlib import Path
-          p = Path('out/uke/macos-27.3-uke/uke-macos/kernel/kernel.macho')
+          p = Path(os.environ['KERNEL'])
           data = bytearray(p.read_bytes())
           ncmds = struct.unpack_from('<I', data, 16)[0]
           off = 32; segs = []
@@ -198,15 +198,21 @@ jobs:
           print('UKE_PANIC_RESET_SECONDS -> 60')
           PY
 
-      - name: Disable entry-probe injection (custom binary probe used instead)
+      - name: Add entry probe reset-before checkpoint
         working-directory: device
         run: |
           python3 - <<'PY'
           from pathlib import Path
           p = Path('board.toml'); s = p.read_text()
+          assert '[payload]\n' in s
+          add = ('[payload]\n'
+                 'entry_probe_reset_delay = 6\n'
+                 'entry_probe_reset_after = "_PE_set_kc_header"\n'
+                 'entry_probe_reset_before = true\n')
+          s = s.replace('[payload]\n', add, 1)
           s = s.replace('panic_screen = true', 'panic_screen = false', 1)
           p.write_text(s)
-          print('entry-probe injection skipped; panic_screen=false')
+          print('entry-probe injection restored')
           PY
 
       - name: Build payload
