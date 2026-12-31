@@ -22,6 +22,18 @@ jobs:
         with:
           path: device
 
+      - name: Drop bluetooth=1 from board.toml (doc: hard-freeze; frees 12 cmdline bytes)
+        working-directory: device
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('board.toml'); s = p.read_text()
+          assert '\n  "bluetooth=1",\n' in s
+          s = s.replace('\n  "bluetooth=1",\n', '\n')
+          p.write_text(s)
+          print('bluetooth=1 removed from board.toml')
+          PY
+
       - name: Check out UniXNU core
         uses: actions/checkout@v4
         with:
@@ -141,10 +153,24 @@ jobs:
             --trust-cache /tmp/trust.bundle \
             --kernel-arg=-v \
             --kernel-arg=-uketextconsole \
+            --kernel-arg=-enable_kprintf_spam \
             --kernel-arg native-ufs-mcq=0 \
             --kernel-arg gpu-metal=2 \
+            --kernel-arg data-reset=1 \
             --unique-chip-id "${{ inputs.seed }}"
           ls -la out/uke/macos-27.3-uke/uke-macos/payload/ || true
+
+      - name: Show kernel command line
+        working-directory: UniXNU
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          t = Path('out/uke/macos-27.3-uke/uke-macos/payload/payload.img').read_bytes()
+          m = re.search(rb'args = "([^"]*)"', t)
+          print('cmdline bytes:', len(m.group(1)) if m else 'not found')
+          print(m.group(1).decode('ascii', 'replace')[:400] if m else '')
+          PY
 
       - name: Download stock vendor_boot for packing
         env:
