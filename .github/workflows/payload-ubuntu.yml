@@ -103,55 +103,51 @@ jobs:
         working-directory: UniXNU
         run: |
           python3 - <<'PY'
-          """Graded-reset ladder probe for the uke macOS kernel.
+          """Graded-reset ladder probe, with a per-level delay so depth shows up in time.
 
-          Why this shape
-          --------------
-          The only host-readable channels on this board are `slot-retry-count:a` (from
-          fastboot) and wall-clock time. `UKE_VENDOR_USB = 0` in the flashed DSC means
-          the UEFI log disk is never exposed, so PRAM text cannot be read back. The probe
-          therefore encodes depth as *how many PSCI resets happen before ABL runs out of
-          retries*, and makes every dangerous path reset on its own so no boot ever needs
-          a human to watch the screen.
+          Why the delay
+          -------------
+          The first ladder run consumed all seven boot attempts, which fits two readings
+          equally well:
 
-          PRAM 0xFF800000 + 0x1200 is the kernel's own slot: UEFI only reads it
-          (UkeUsbLogDxe.c:1556), and UEFI's own persistence lives at 0xA7605000, so a
-          counter there survives PSCI SYSTEM_RESET.
+              (a) the PRAM counter survives PSCI SYSTEM_RESET, so the ladder climbed all
+                  six rungs and the seventh attempt ran free until a trap or a vector
+                  reset it;
+              (b) the counter does not survive, so every attempt reset at C1 and the
+                  seven attempts were spent on the entry instruction.
 
-          Slot layout
-          -----------
-              +0x00  u32  magic 0x50454B55 ("UKEP")
-              +0x04  u32  boot counter, incremented once per boot at the entry
+          `slot-retry-count:a` cannot separate them: both end at 0. And the counter is
+          only readable while the device sits in fastboot, which never happens while the
+          ladder is running, so per-attempt timing is not observable either. What is
+          observable is the total time from `fastboot reboot` to the moment the device
+          comes back to fastboot.
 
-          Ladder
-          ------
-          The entry increments the counter. A checkpoint at level N resets only when the
-          counter equals N, so each boot advances exactly one rung:
+          So each rung now waits before it resets, and the wait grows with the rung:
 
-              attempt 1  counter 1  C1 entry              resets immediately
-              attempt 2  counter 2  C2 _start_first_cpu   resets immediately
-              attempt 3  counter 3  C3 after LC assert    resets immediately
-              attempt 4  counter 4  C4 after pt loops     resets immediately
-              attempt 5  counter 5  C5 before MMU on      resets immediately
-              attempt 6  counter 6  GATE _arm_init        resets immediately
-              attempt 7  counter 7  nothing matches       the kernel runs free
+              C1 entry            0 s   (immediate)
+              C2 _start_first_cpu 15 s
+              C3 after LC assert  30 s
+              C4 after pt loops   45 s
+              C5 before MMU on    60 s
+              GATE _arm_init      90 s
 
-          The entry always increments, so no rung can loop forever: a trap or an exception
-          resets without touching the counter, and the next boot is one rung further up.
+          Traps and vectors reset immediately, with no wait, so an exception shows up as
+          an attempt that ends early instead of adding to the total.
 
           Reading the result
           ------------------
-          `set_active a` restores `slot-retry-count:a` to 7 (measured), so all seven
-          attempts fit. Poll the variable while the device boots; each decrement is one
-          attempt, and the time between decrements says what happened:
+          Seven boots at roughly 45 s each is about 315 s of boot time on its own.
 
-              fast reset          a checkpoint was reached
-              ~3 s then reset     a spin-trap or an exception vector fired
-              one long hang       PSCI reset does not work this early, or the kernel
-                                  never executed at all
+              ~315 s total    every attempt reset at C1      -> the counter does not
+                                                                survive the reset
+              ~555 s or more  the rungs were climbed         -> the counter survives,
+                                                                and the total says how
+                                                                far: 15/45/90/150/240 s
+                                                                of waiting is rungs
+                                                                2/3/4/5/6
 
-          retry-count 6 at the end means no reset ever happened, i.e. the kernel's first
-          instruction never ran.
+          A total near 315 s plus one long hang means the ladder climbed and the free
+          seventh attempt died somewhere the probe does not cover.
           """
           import os
           import struct
@@ -220,6 +216,16 @@ jobs:
               return 0x54000000 | ((rel & 0x7FFFF) << 5) | cond
 
 
+          def mov_imm32(rd, value):
+              """movz + at most one movk for a 32-bit constant."""
+              assert 0 <= value < 2 ** 32
+              out = [movz(rd, value & 0xFFFF)]
+              hi = (value >> 16) & 0xFFFF
+              if hi:
+                  out.append(movk(rd, hi, hw=1))
+              return out
+
+
           # PSCI SYSTEM_RESET. The kernel itself issues `movz w0,#9; movk w0,#0x8400,lsl#16;
           # smc #0` in 26 places, so both the conduit and the function id come from the image.
           RESET = [movz(0, 9, sf=0), movk(0, 0x8400, hw=1, sf=0),
@@ -227,41 +233,38 @@ jobs:
                    0xD4000003,
                    0xD503205F, 0x14000000]
 
-          # x9 = 0xFF800000 + 0x1200
+          # x9 = 0xFF800000 + 0x1200, the kernel's own PRAM slot: UEFI only reads it
+          # (UkeUsbLogDxe.c:1556) and keeps its own state at 0xA7605000.
           PRAM_HEAD = [movz(9, 0xFF80, hw=1), movz(10, 0x1200, sf=0), 0x8B0A0129]
 
           MAGIC = 0x50454B55            # "UKEP"
+          TIMEBASE_HZ = 24000000        # timebase-hz=24000000 on this device
 
-          # ~3 s at timebase-hz=24000000 -> 72,000,000 ticks = 0x044AA200.
           # `mrs xN, cntpct_el0` is 0xD53BE000 | N, taken from the kernel's own
           # `mrs x1, cntpct_el0` = 0xD53BE021 at 0xBB9435C.
-          DELAY_TICKS = 0x044AA200
-          DELAY_HEAD = [0xD53BE029,                                   # mrs x9, cntpct_el0
-                        movz(10, DELAY_TICKS & 0xFFFF),               # mov x10, #0xa200
-                        movk(10, DELAY_TICKS >> 16, hw=1),            # movk x10, #0x44a, lsl #16
-                        0x8B0A0129]                                   # add x9, x9, x10
-          DELAY_BODY = [0xD53BE02A,                                   # mrs x10, cntpct_el0
-                        0xEB09015F]                                   # cmp x10, x9
+          MRS_CNTPCT_X9 = 0xD53BE029
+          MRS_CNTPCT_X10 = 0xD53BE02A
+          CMP_X10_X9 = 0xEB09015F
 
           START_FIRST_CPU = 0xfffffff00bb9405c
           VBAR = 0xfffffff00bb93000
           CAVE = 0xfffffff00bb92490
 
-          # (label, site, original word, level, cave size)
+          # (label, site, original word, level, seconds to wait before resetting, cave size)
           CHECKS = [
-              ('C1 entry',            0xfffffff00bb92488, 0x140006F5, 1, 0xA0),
-              ('C2 _start_first_cpu', 0xfffffff00bb9405c, 0xD510109F, 2, 0x50),
-              ('C3 after LC assert',  0xfffffff00bb9410c, 0xF9401C01, 3, 0x50),
-              ('C4 after pt loops',   0xfffffff00bb94290, 0xD5033B9F, 4, 0x50),
-              ('C5 before MMU on',    0xfffffff00bb94404, 0xD5033FDF, 5, 0x50),
-              ('GATE _arm_init',      0xfffffff00c507078, 0xD503237F, 6, 0x50),
+              ('C1 entry',            0xfffffff00bb92488, 0x140006F5, 1,  0, 0xA0),
+              ('C2 _start_first_cpu', 0xfffffff00bb9405c, 0xD510109F, 2, 15, 0x80),
+              ('C3 after LC assert',  0xfffffff00bb9410c, 0xF9401C01, 3, 30, 0x80),
+              ('C4 after pt loops',   0xfffffff00bb94290, 0xD5033B9F, 4, 45, 0x80),
+              ('C5 before MMU on',    0xfffffff00bb94404, 0xD5033FDF, 5, 60, 0x80),
+              ('GATE _arm_init',      0xfffffff00c507078, 0xD503237F, 6, 90, 0x80),
           ]
 
           # (label, site, original word, cond or None, cave size)
           TRAPS = [
-              ('T1 LC-not-SEGMENT_64', 0xfffffff00bb94108, 0x54000001, 0x1, 0x50),
-              ('T2 pt-loop-overflow',  0xfffffff00bb9428c, 0x14000000, None, 0x50),
-              ('T3 sctlr-readback',    0xfffffff00bb94434, 0x54000001, 0x1, 0x50),
+              ('T1 LC-not-SEGMENT_64', 0xfffffff00bb94108, 0x54000001, 0x1, 0x40),
+              ('T2 pt-loop-overflow',  0xfffffff00bb9428c, 0x14000000, None, 0x40),
+              ('T3 sctlr-readback',    0xfffffff00bb94434, 0x54000001, 0x1, 0x40),
           ]
 
           VECTORS = ['sync_el1t', 'irq_el1t', 'fiq_el1t', 'serror_el1t',
@@ -269,31 +272,46 @@ jobs:
                      'sync_el0t', 'irq_el0t', 'fiq_el0t', 'serror_el0t',
                      'sync_el0h', 'irq_el0h', 'fiq_el0h', 'serror_el0h']
 
+
+          def delay_reset(start_va, seconds):
+              """Wait `seconds` on CNTPCT_EL0, then PSCI SYSTEM_RESET.
+
+              The back-edge has to point at the first instruction of the loop body, which
+              is two instructions before the branch; encoding it as a branch to itself
+              turns the wait into an immediate reset and destroys the timing signal.
+              """
+              if seconds == 0:
+                  return list(RESET)
+              ticks = seconds * TIMEBASE_HZ
+              head = [MRS_CNTPCT_X9] + mov_imm32(10, ticks) + [0x8B0A0129]   # add x9, x9, x10
+              loop_va = start_va + len(head) * 4
+              baddr = start_va + (len(head) + 2) * 4
+              assert (loop_va - baddr) // 4 == -2, 'back-edge displacement must be -2'
+              back = bcond_word(baddr, loop_va, 0x3)      # b.lo -> loop head
+              return head + [MRS_CNTPCT_X10, CMP_X10_X9, back] + RESET
+
+
           # ---- allocate --------------------------------------------------------------
           plan = []
           cur = CAVE
-          for label, site, orig, level, size in CHECKS:
-              plan.append((label, site, orig, cur, size, 'check', level))
+          for label, site, orig, level, secs, size in CHECKS:
+              plan.append((label, site, orig, cur, size, 'check', (level, secs)))
               cur += size
           for label, site, orig, cond, size in TRAPS:
               plan.append((label, site, orig, cur, size, 'trap', cond))
               cur += size
           for i, nm in enumerate(VECTORS):
-              plan.append(('V%02d %s' % (i, nm), VBAR + i * 0x80, 0x14000000, cur, 0x50, 'vector', None))
-              cur += 0x50
+              plan.append(('V%02d %s' % (i, nm), VBAR + i * 0x80, 0x14000000, cur, 0x40, 'vector', None))
+              cur += 0x40
 
           assert cur <= VBAR, 'cave pool overflow: %016x > %016x' % (cur, VBAR)
           print('cave pool 0x%016x..0x%016x (%d of %d bytes)'
                 % (CAVE, cur, cur - CAVE, VBAR - CAVE))
 
-
-          def delay_then_reset(cave):
-              """DELAY_HEAD, a two-instruction loop, the back-edge, then RESET."""
-              loop_va = cave + len(DELAY_HEAD) * 4
-              baddr = cave + (len(DELAY_HEAD) + 2) * 4
-              assert (loop_va - baddr) // 4 == -2, 'back-edge displacement must be -2'
-              back = bcond_word(baddr, loop_va, 0x3)      # b.lo -> loop head
-              return DELAY_HEAD + DELAY_BODY + [back] + RESET
+          orig_word = {label: orig for label, _, orig, _, _, _ in CHECKS}
+          orig_word.update({label: orig for label, _, orig, _, _ in TRAPS})
+          for i, nm in enumerate(VECTORS):
+              orig_word['V%02d %s' % (i, nm)] = 0x14000000
 
 
           def emit(label, site, cave, size, code, patch):
@@ -308,17 +326,12 @@ jobs:
               print('%-24s site %016x -> cave %016x (%2d insns)' % (label, site, cave, len(code)))
 
 
-          orig_word = {label: orig for label, _, orig, _, _ in CHECKS}
-          orig_word.update({label: orig for label, _, orig, _, _ in TRAPS})
-          for i, nm in enumerate(VECTORS):
-              orig_word['V%02d %s' % (i, nm)] = 0x14000000
-
           # ---- emit ------------------------------------------------------------------
           for label, site, orig, cave, size, kind, arg in plan:
               if kind == 'check':
-                  level = arg
+                  level, secs = arg
                   if level == 1:
-                      # The entry has to install the magic and clear a stale counter before
+                      # The entry installs the magic and clears a stale counter before
                       # anything else reads it, otherwise a wiped PRAM makes every attempt
                       # look like rung 1 and the ladder never climbs.
                       head = PRAM_HEAD + [
@@ -332,15 +345,17 @@ jobs:
                       init = [movz(13, 0, sf=0), str_w(13, 9, 4), str_w(12, 9, 0)]
                       code = head + [bcond_word(b1, ok1, 0x0)] + init
                   else:
-                      code = PRAM_HEAD
+                      code = list(PRAM_HEAD)
 
                   code = code + [ldr_w(11, 9, 4)]
                   if level == 1:
                       code = code + [add_w(11, 11, 1), str_w(11, 9, 4)]
                   code = code + [cmp_w(11, level)]
+
                   b2 = cave + len(code) * 4
-                  skip = b2 + 4 + len(RESET) * 4
-                  code = code + [bcond_word(b2, skip, 0x1)] + RESET
+                  block = delay_reset(b2 + 4, secs)
+                  skip = b2 + 4 + len(block) * 4
+                  code = code + [bcond_word(b2, skip, 0x1)] + block
                   if level == 1:
                       # site+4 is zero padding (udf #0), so tail-call _start_first_cpu.
                       code.append(b_word(cave + len(code) * 4, START_FIRST_CPU))
@@ -349,15 +364,13 @@ jobs:
                       code.append(b_word(cave + len(code) * 4, site + 4))
                   emit(label, site, cave, size, code, b_word(site, cave))
               else:
-                  # Traps and vectors never touch the counter: the entry already advanced it,
-                  # so the next boot climbs one rung instead of looping on the same one.
-                  #
-                  # A vector entry must be an UNCONDITIONAL branch. `arg` is the condition
-                  # for a conditional trap site and None for everything else; encoding a
-                  # vector as `b.cond` would leave the jump to chance, because NZCV is
-                  # whatever the exception left behind, and a fall-through lands on the
-                  # `b <self>` that used to sit there.
-                  code = delay_then_reset(cave)
+                  # Traps and vectors reset immediately and never touch the counter: the
+                  # entry already advanced it, so the next boot climbs one rung instead of
+                  # looping on the same one. An unconditional branch is required here -- a
+                  # conditional one would leave the jump to whatever NZCV the exception
+                  # left behind, and a fall-through lands on the `b <self>` that used to
+                  # sit at the vector.
+                  code = list(RESET)
                   patch = (bcond_word(site, cave, arg) if arg is not None else b_word(site, cave))
                   emit(label, site, cave, size, code, patch)
 
