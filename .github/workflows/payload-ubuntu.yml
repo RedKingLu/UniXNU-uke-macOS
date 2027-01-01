@@ -401,7 +401,6 @@ jobs:
             --kernel-arg=-enable_kprintf_spam \
             --kernel-arg native-ufs-mcq=0 \
             --kernel-arg gpu-metal=2 \
-            --kernel-arg data-reset=1 \
             --unique-chip-id "${{ inputs.seed }}"
           ls -la out/uke/macos-27.3-uke/uke-macos/payload/ || true
 
